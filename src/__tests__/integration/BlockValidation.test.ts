@@ -173,6 +173,36 @@ describe('Block validation (single path)', () => {
 		await expect(chain.addMinedBlock(block)).rejects.toThrow('invalid proof of work');
 	});
 
+	it('should reject a coinbase whose height does not match its block', async () => {
+		const miner = openWallet(dir, 'miner');
+		const chain = openChain(dir);
+		await mineBlocks(chain, miner.address, 1);
+		advanceTime(BLOCK_TIME * 1000);
+		const height = chain.getChain().length;
+		const block = solve(
+			new Block(
+				Date.now(),
+				[Transaction.coinbase(miner.address, POW_BLOCK_REWARD, height + 1)],
+				chain.getLatestBlock().hash,
+				0,
+				chain.getRequiredBits(),
+				height,
+			),
+		);
+
+		await expect(chain.addMinedBlock(block)).rejects.toThrow('coinbase height does not match block index');
+	});
+
+	it('should reject a PoW block that carries a block signature', async () => {
+		const miner = openWallet(dir, 'miner');
+		const chain = openChain(dir);
+		await mineBlocks(chain, miner.address, 1);
+		const block = nextBlock(chain, miner, []);
+		block.signature = miner.signDigest(Buffer.from(block.hash, 'hex')); // not covered by the hash
+
+		await expect(chain.addMinedBlock(block)).rejects.toThrow('PoW blocks must not carry a block signature');
+	});
+
 	it('should leave the chain usable after rejecting a block', async () => {
 		const miner = openWallet(dir, 'miner');
 		const chain = openChain(dir);

@@ -114,7 +114,7 @@ The goal of the ordering is a node that actually works end to end: it starts, mi
 
 | ID | Task | Status | Priority | Size | Depends on | Source |
 | --- | --- | --- | --- | --- | --- | --- |
-| [TASK-0056](TASK-0056-pos-rule-tests.md) | Tests for every PoS block rule | pending | P1 | small | none | F-056 |
+| [TASK-0056](TASK-0056-pos-rule-tests.md) | Tests for every PoS block rule | done | P1 | small | none | F-056 |
 | [TASK-0057](TASK-0057-invalid-only-for-committed-content.md) | A block is marked invalid only for content its hash commits to, never for the clock | pending | P1 | medium | TASK-0056 | F-036, F-041 |
 | [TASK-0058](TASK-0058-side-blocks-cost-their-producer.md) | Side blocks cost their producer: checked before they are stored or relayed | pending | P1 | large | TASK-0057 | F-037 |
 | [TASK-0059](TASK-0059-peer-send-backpressure.md) | Backpressure on peer sends; block replies read only what they send | pending | P1 | small | none | F-038 |

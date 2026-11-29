@@ -21,7 +21,7 @@ A hybrid PoW/PoS blockchain node in TypeScript: UTXO transactions, secp256k1 sig
 - `src/blockchain/target.ts` (compact `bits` ↔ target, block work) and `src/blockchain/retarget.ts` (`requiredBits`: per-block retarget, separate for PoW and PoS)
 - `src/blockchain/kernel.ts`: PoS kernel hash, kernel target check, stake modifier chaining
 - Tests sit next to their sources in `__tests__/` folders (`*.test.ts`). Most unit tests mock `fs` and `protobufjs`; `Blockchain.test.ts` uses a temp dir per test, because blocks other than the tip are read back from the block files.
-- `src/__tests__/integration/`: tests with real files in temp dirs (`helpers.ts`: `openChain`, `openWallet`, `mineBlocks`, `solve`). `ConsensusAttacks.test.ts` holds the attack scenarios from the assessment as regression tests (all fixed; an open one would be `test.failing`)
+- `src/__tests__/integration/`: tests with real files in temp dirs (`helpers.ts`: `openChain`, `openWallet`, `mineBlocks`, `solve`, and `buildStakeBlock`/`resealStakeBlock` for PoS blocks that break one rule). `ConsensusAttacks.test.ts` holds the attack scenarios from the assessment as regression tests (all fixed; an open one would be `test.failing`)
 
 ## Setup and commands
 

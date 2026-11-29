@@ -6,9 +6,16 @@ import * as path from 'path';
 import { Block } from '../../blockchain/Block.js';
 import { Blockchain, type BlockchainOptions } from '../../blockchain/Blockchain.js';
 import { Transaction } from '../../blockchain/Transaction.js';
+import type { UTXO } from '../../blockchain/UtxoSet.js';
 import { Wallet } from '../../blockchain/Wallet.js';
 import { requiredBits } from '../../blockchain/retarget.js';
-import { BLOCK_TIME, POW_BLOCK_REWARD, STAKE_MIN_AGE, STAKE_TIMESTAMP_GRANULARITY } from '../../config.js';
+import {
+	BLOCK_TIME,
+	POS_BLOCK_REWARD,
+	POW_BLOCK_REWARD,
+	STAKE_MIN_AGE,
+	STAKE_TIMESTAMP_GRANULARITY,
+} from '../../config.js';
 
 const START_TIME = Date.UTC(2027, 0, 1);
 
@@ -119,4 +126,46 @@ export async function stakeBlocks(chain: Blockchain, wallet: Wallet, count: numb
 		blocks.push(block);
 	}
 	return blocks;
+}
+
+/**
+ * A PoS block staking `kernel` at `timestamp` on `parent` (default: the tip), built like
+ * createStakeBlock but without its eligibility and kernel-target checks, so a test can break one
+ * PoS rule at a time. Signed by `wallet` with the kernel owner's key. Its `bits` are the tip's
+ * next PoS target, also when `parent` is another block. Not added.
+ */
+export function buildStakeBlock(
+	chain: Blockchain,
+	wallet: Wallet,
+	kernel: UTXO,
+	timestamp: number,
+	parent: Block = chain.getLatestBlock(),
+): Block {
+	const owner = kernel.output.address;
+	const height = parent.index + 1;
+	const coinstake = new Transaction(
+		[{ previousTx: kernel.txHash, outputIndex: kernel.outputIndex, publicKey: '', signature: '' }],
+		[
+			{ address: owner, amount: 0n }, // coinstake marker
+			{ address: owner, amount: kernel.output.amount },
+		],
+		timestamp,
+	);
+	const block = new Block(
+		timestamp,
+		[Transaction.coinbase(owner, POS_BLOCK_REWARD, height, timestamp), coinstake],
+		parent.hash,
+		0,
+		chain.getRequiredBits(true),
+		height,
+	);
+	resealStakeBlock(block, wallet, owner);
+	return block;
+}
+
+/** Sign a stake block again after a test changed it: the coinstake, the hash, the block signature. */
+export function resealStakeBlock(block: Block, wallet: Wallet, owner: string = wallet.address): void {
+	wallet.signTransaction(block.transactions[1], 'stake', [owner]);
+	block.hash = block.calculateHash();
+	block.signature = wallet.signDigest(Buffer.from(block.hash, 'hex'), owner);
 }

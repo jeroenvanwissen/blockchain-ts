@@ -3,11 +3,19 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { Block } from '../../blockchain/Block.js';
-import { stakeTieBreak } from '../../blockchain/kernel.js';
+import { kernelHash, meetsKernelTarget, stakeTieBreak } from '../../blockchain/kernel.js';
 import { Transaction } from '../../blockchain/Transaction.js';
 import type { Wallet } from '../../blockchain/Wallet.js';
-import { COIN, POS_BLOCK_REWARD, STAKE_MIN_AGE, STAKE_TIMESTAMP_GRANULARITY } from '../../config.js';
 import {
+	COIN,
+	POS_BLOCK_REWARD,
+	STAKE_MIN_AGE,
+	STAKE_MIN_CONFIRMATIONS,
+	STAKE_TIMESTAMP_GRANULARITY,
+} from '../../config.js';
+import {
+	advanceTime,
+	buildStakeBlock,
 	findStakeBlock,
 	finishPowPhase,
 	makeTempDir,
@@ -17,7 +25,9 @@ import {
 	openPosChain,
 	openWallet,
 	POS_TEST_CUTOFF,
+	powBlockOn,
 	removeTempDir,
+	resealStakeBlock,
 	stakeBlocks,
 	useTestClock,
 } from './helpers.js';
@@ -204,5 +214,132 @@ describe('Proof of stake (kernel)', () => {
 				removeTempDir(copy);
 			}
 		}
+	});
+
+	// One test per PoS block rule (TASK-0056): each block is valid except for the rule it breaks
+	describe('block rules', () => {
+		/** A chain in the PoS phase, the next slot, and a kernel output that may stake in it. */
+		async function readyKernel() {
+			const { chain, staker } = await readyChain();
+			const slot = nextStakeTime(chain);
+			const [kernel] = chain.getStakeableUTXOs(staker.addresses(), slot);
+			return { chain, staker, kernel, slot };
+		}
+
+		it('should accept a block from buildStakeBlock, and reject a kernel spent before it', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			await expect(chain.addMinedBlock(buildStakeBlock(chain, staker, kernel, slot))).resolves.toBe('connected');
+
+			const again = buildStakeBlock(chain, staker, kernel, slot + STAKE_TIMESTAMP_GRANULARITY);
+			await expect(chain.addMinedBlock(again)).rejects.toThrow('kernel input is missing or spent');
+		});
+
+		it('should reject a kernel that does not meet the stake target', async () => {
+			const { chain, staker } = await readyChain();
+			const small = openWallet(dir, 'small');
+			const { transaction } = chain.createPayment(staker, [{ address: small.address, amount: 1n }]);
+			await chain.addTransaction(transaction);
+			await stakeBlocks(chain, staker, STAKE_MIN_CONFIRMATIONS);
+			advanceTime((STAKE_MIN_AGE + 60) * 1000);
+
+			// A 1-unit output meets the target in about one slot in 2^20: find a slot it misses
+			const [kernel] = chain.getUTXOs(small.address);
+			const bits = chain.getRequiredBits(true);
+			const hits = (slot: number) =>
+				meetsKernelTarget(
+					kernelHash(chain.getStakeModifier(), kernel.txTimestamp, kernel.txHash, kernel.outputIndex, slot),
+					bits,
+					kernel.output.amount,
+				);
+			let slot = nextStakeTime(chain);
+			while (hits(slot)) slot += STAKE_TIMESTAMP_GRANULARITY;
+
+			await expect(chain.addMinedBlock(buildStakeBlock(chain, small, kernel, slot))).rejects.toThrow(
+				'kernel does not meet the stake target',
+			);
+		});
+
+		it('should reject a kernel with fewer than STAKE_MIN_CONFIRMATIONS confirmations', async () => {
+			const { chain, staker } = await readyChain();
+			// The last PoW coinbase: old enough to stake, but confirmed by one block
+			const kernel = chain.getUTXOs(staker.address).find((utxo) => utxo.blockIndex === POS_TEST_CUTOFF)!;
+
+			await expect(chain.addMinedBlock(buildStakeBlock(chain, staker, kernel, nextStakeTime(chain)))).rejects.toThrow(
+				'kernel input does not have enough confirmations',
+			);
+		});
+
+		it('should reject a coinstake that does not return the stake to the kernel owner', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			const block = buildStakeBlock(chain, staker, kernel, slot);
+			block.transactions[1].outputs[1].address = openWallet(dir, 'other').address;
+			resealStakeBlock(block, staker);
+
+			await expect(chain.addMinedBlock(block)).rejects.toThrow('coinstake must return the stake to the kernel owner');
+		});
+
+		it('should reject a coinstake dated differently from its block', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			const block = buildStakeBlock(chain, staker, kernel, slot);
+			block.transactions[1].timestamp = slot - STAKE_TIMESTAMP_GRANULARITY;
+			resealStakeBlock(block, staker);
+
+			await expect(chain.addMinedBlock(block)).rejects.toThrow('coinstake timestamp must equal the block timestamp');
+		});
+
+		it('should reject a second coinstake later in the block', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			const second = chain.getStakeableUTXOs(staker.addresses(), slot)[1];
+			const extra = new Transaction(
+				[{ previousTx: second.txHash, outputIndex: second.outputIndex, publicKey: '', signature: '' }],
+				[
+					{ address: staker.address, amount: 0n },
+					{ address: staker.address, amount: second.output.amount },
+				],
+				slot,
+			);
+			staker.signTransaction(extra, 'stake');
+			const block = buildStakeBlock(chain, staker, kernel, slot);
+			block.transactions.push(extra);
+			resealStakeBlock(block, staker);
+
+			await expect(chain.addMinedBlock(block)).rejects.toThrow(
+				'transaction 2: coinstake is only valid as the second transaction of a PoS block',
+			);
+		});
+
+		it('should reject a coinstake dated before its kernel input', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			// Unreachable from chain data: the age rule counts from the kernel's block, which is
+			// never earlier than the kernel's transaction. Edit the kernel's entry to test the guard.
+			kernel.txTimestamp = slot + 1;
+
+			await expect(chain.addMinedBlock(buildStakeBlock(chain, staker, kernel, slot))).rejects.toThrow(
+				'coinstake timestamp is earlier than the kernel input',
+			);
+		});
+
+		it('should reject a kernel input signed by a key that does not own the kernel', async () => {
+			const { chain, staker, kernel, slot } = await readyKernel();
+			const block = buildStakeBlock(chain, staker, kernel, slot);
+			resealStakeBlock(block, openWallet(dir, 'other')); // coinstake and block signed by another key
+
+			await expect(chain.addMinedBlock(block)).rejects.toThrow('kernel input public key does not own the stake');
+		});
+
+		it('should reject a side block of the wrong consensus type for its height', async () => {
+			const { chain, staker } = await readyChain();
+			const powBlocks = chain.getChain();
+
+			// PoS at a PoW height: a stake block on block 10, beside the active blocks 11 and 12
+			const kernel = chain.getUTXOs(staker.address).find((utxo) => utxo.blockIndex === 1)!;
+			const early = buildStakeBlock(chain, staker, kernel, nextStakeTime(chain), powBlocks[POS_TEST_CUTOFF - 2]);
+			await expect(chain.addMinedBlock(early)).rejects.toThrow('wrong consensus type for this height');
+
+			// PoW at a PoS height: a PoW block on block 12, beside the active PoS block 13
+			await stakeBlocks(chain, staker, 1);
+			const late = powBlockOn(powBlocks, staker.address);
+			await expect(chain.addMinedBlock(late)).rejects.toThrow('wrong consensus type for this height');
+		});
 	});
 });
