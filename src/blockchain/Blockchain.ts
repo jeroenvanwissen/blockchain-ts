@@ -39,6 +39,7 @@ import {
 	MAX_BLOCK_TRANSACTIONS,
 	MAX_MEMPOOL_BYTES,
 	MAX_FUTURE_BLOCK_TIME,
+	MAX_REORG_DEPTH,
 	MAX_TRANSACTION_INPUTS,
 	MAX_TRANSACTION_OUTPUTS,
 	MIN_RELAY_FEE_PER_KB,
@@ -48,6 +49,7 @@ import {
 	STAKE_TIMESTAMP_GRANULARITY,
 } from '../config.js';
 import { logger } from '../logger.js';
+import { alongBranch, BranchUtxos, type UtxoView } from './branch.js';
 
 const log = logger('Blockchain');
 
@@ -58,6 +60,8 @@ export interface BlockchainOptions {
 	validateTimestamps?: boolean;
 	/** Last PoW height; PoS from the next block (default POW_CUTOFF_BLOCK) */
 	powCutoffBlock?: number;
+	/** Deepest fork below the tip a branch may have to be stored or activated (default MAX_REORG_DEPTH) */
+	maxReorgDepth?: number;
 	/** Directory for blk*.dat and index.dat (defaults to BLOCKS_DIR from config) */
 	blocksDir?: string;
 	/** Mempool and wallet minimum fee in base units per 1000 bytes (default MIN_RELAY_FEE_PER_KB) */
@@ -153,8 +157,21 @@ export class ChainEntry implements BlockPosition {
 /** Chain state a block is validated against; `utxos` advances as blocks connect. */
 interface ConnectContext {
 	prevBlocks: readonly BlockHeader[]; // chain up to and including the parent block
-	utxos: UtxoSet;
-	modifiers: string[]; // stake modifier after each block in prevBlocks
+	utxos: UtxoView;
+	modifiers: readonly string[]; // stake modifier after each block in prevBlocks
+}
+
+/**
+ * A side branch's state after its block `tip` (TASK-0058), for validating the next block on it:
+ * the unspent outputs, headers and stake modifiers along the branch. Built against the active tip
+ * `activeTip` and stale once that moves.
+ */
+interface BranchState extends ConnectContext {
+	tip: string;
+	activeTip: string;
+	fork: ChainEntry; // the last block the branch shares with the active chain
+	entries: ChainEntry[]; // the branch's blocks above the fork
+	branchModifiers: string[]; // their stake modifiers
 }
 
 export class Blockchain {
@@ -164,6 +181,7 @@ export class Blockchain {
 	private _tipBlock: Block; // the active tip with its transactions (the others are read from disk)
 	private _utxos = new UtxoSet();
 	private _modifiers: string[] = [GENESIS_STAKE_MODIFIER]; // stake modifier after each block
+	private _branch?: BranchState; // the last side branch a block was validated on (TASK-0058)
 	private _index = new Map<string, ChainEntry>(); // every known block, by hash
 	// The state of the active chain on disk (TASK-0053): the UTXO set, undo data, stake modifiers,
 	// the txid index and address histories, written as each block connects or disconnects
@@ -187,6 +205,7 @@ export class Blockchain {
 			validateDifficulty: true,
 			validateTimestamps: true,
 			powCutoffBlock: POW_CUTOFF_BLOCK,
+			maxReorgDepth: MAX_REORG_DEPTH,
 			blocksDir: BLOCKS_DIR,
 			minRelayFeePerKb: MIN_RELAY_FEE_PER_KB,
 			maxMempoolBytes: MAX_MEMPOOL_BYTES,
@@ -667,20 +686,21 @@ export class Blockchain {
 			throw new Error('genesis block hash mismatch');
 		}
 		const prevBlocks = blocks.slice(0, 1);
-		const ctx: ConnectContext = { prevBlocks, utxos: new UtxoSet(), modifiers: [GENESIS_STAKE_MODIFIER] };
+		const utxos = new UtxoSet();
+		const modifiers = [GENESIS_STAKE_MODIFIER];
 		const undo: UTXO[][] = [[]];
-		ctx.utxos.addOutputs(blocks[0].transactions[0], 0, blocks[0].timestamp);
+		utxos.addOutputs(blocks[0].transactions[0], 0, blocks[0].timestamp);
 		for (let i = 1; i < blocks.length; i++) {
 			try {
-				const result = this._connectBlock(blocks[i], ctx);
-				ctx.modifiers.push(result.modifier);
+				const result = this._connectBlock(blocks[i], { prevBlocks, utxos, modifiers });
+				modifiers.push(result.modifier);
 				undo.push(result.undo);
 			} catch (error) {
 				throw Object.assign(new Error(`block ${i}: ${(error as Error).message}`), { height: i });
 			}
 			prevBlocks.push(blocks[i]);
 		}
-		return { utxos: ctx.utxos, modifiers: ctx.modifiers, undo };
+		return { utxos, modifiers, undo };
 	}
 
 	/**
@@ -773,6 +793,7 @@ export class Blockchain {
 	 * modifiers from the database again.
 	 */
 	private _restoreFromDb(): void {
+		this._branch = undefined;
 		for (const hash of this._batch!.added) this._index.delete(hash);
 		const tip = this._db.tip();
 		const entry = tip && this._index.get(tip.hash);
@@ -961,6 +982,7 @@ export class Blockchain {
 			fork = this._index.get(fork.previousHash)!;
 		}
 		branch.reverse();
+		this._checkForkDepth(fork);
 
 		const disconnected: Block[] = [];
 		while (this.chain.length - 1 > fork.height) disconnected.unshift(this._disconnectTip());
@@ -1009,11 +1031,14 @@ export class Blockchain {
 	}
 
 	/**
-	 * Checks before a block is stored on a side branch: that it is the block its hash names and
-	 * isn't too new (neither marks it invalid), then what needs no branch state. Full validation
-	 * happens if it becomes active.
+	 * Validate a block for a side branch before it is stored (TASK-0058): first what needs only the
+	 * block (that it is the block its hash names and isn't too new, neither of which marks it
+	 * invalid; its size, type for its height and proof of work), then everything else through
+	 * _connectBlock, against its branch's state at `parent`. Returns that state, which now includes
+	 * the block's outputs, and the block's stake modifier: the caller records the block in it once
+	 * the block is stored.
 	 */
-	private _checkSideBlock(block: Block, parent: ChainEntry): void {
+	private _checkSideBlock(block: Block, parent: ChainEntry): { branch: BranchState; modifier: string } {
 		Blockchain._checkCommitted(block);
 		this._checkNotTooNew(block);
 		const height = parent.height + 1;
@@ -1029,12 +1054,70 @@ export class Blockchain {
 		if (block.isProofOfWork() && !block.isValid()) {
 			throw new Error('invalid proof of work');
 		}
-		if (this._options.validateDifficulty) {
-			const branch = this._branchTo(parent);
-			if (block.bits !== requiredBits(branch, height, block.isProofOfStake())) {
-				throw new Error('incorrect block difficulty');
-			}
+		const branch = this._branchState(parent);
+		const { modifier } = this._connectBlock(block, branch);
+		return { branch, modifier };
+	}
+
+	/**
+	 * The state of the branch ending at `parent` (a side block, or an active block below the tip),
+	 * to validate a block on it: the cached one if it is at `parent` and the active tip hasn't
+	 * moved, else built at the fork point, validating the branch's stored blocks on it again. Costs
+	 * the branch's length, not the chain's height.
+	 */
+	private _branchState(parent: ChainEntry): BranchState {
+		const cached = this._branch;
+		if (cached?.tip === parent.hash && cached.activeTip === this._tip.hash) return cached;
+		const stored: ChainEntry[] = [];
+		let fork = parent;
+		while (!this._isActive(fork)) {
+			stored.push(fork);
+			fork = this._index.get(fork.previousHash)!;
 		}
+		stored.reverse();
+		this._checkForkDepth(fork);
+
+		const entries: ChainEntry[] = [];
+		const branchModifiers: string[] = [];
+		const forkHeight = fork.height;
+		const state: BranchState = {
+			tip: fork.hash,
+			activeTip: this._tip.hash,
+			fork,
+			entries,
+			branchModifiers,
+			prevBlocks: alongBranch(this.chain, forkHeight, entries),
+			modifiers: alongBranch(this._modifiers, forkHeight, branchModifiers),
+			utxos: new BranchUtxos(this._utxos, forkHeight, () =>
+				storing('could not read undo data', () => this.chain.slice(forkHeight + 1).flatMap((entry) => this._db.undo(entry.hash))),
+			),
+		};
+		this._branch = undefined; // until it is complete
+		for (const entry of stored) {
+			let modifier: string;
+			try {
+				({ modifier } = this._connectBlock(this._readBlock(entry), state));
+			} catch (error) {
+				if (error instanceof StorageError || error instanceof UncommittedError) throw error;
+				// Stored before side blocks were validated: invalid, as activating its branch would find
+				entry.isInvalid = true;
+				storing(`could not mark block ${entry.height} invalid`, () => this._db.markInvalid(entry.hash));
+				throw new Error(`parent block is invalid: block ${entry.height}: ${(error as Error).message}`, { cause: error });
+			}
+			entries.push(entry);
+			branchModifiers.push(modifier);
+			state.tip = entry.hash;
+		}
+		this._branch = state;
+		return state;
+	}
+
+	/** Refuse a branch that forks more than maxReorgDepth below the tip (an UncommittedError). */
+	private _checkForkDepth(fork: ChainEntry): void {
+		const depth = this._tip.height - fork.height;
+		if (depth <= this._options.maxReorgDepth) return;
+		const reason = `branch forks ${depth} blocks below the tip (limit ${this._options.maxReorgDepth})`;
+		throw Object.assign(new UncommittedError(reason), { height: fork.height + 1, reason });
 	}
 
 	/**
@@ -1067,7 +1150,7 @@ export class Blockchain {
 			return 'connected';
 		}
 
-		this._checkSideBlock(block, parent);
+		const { branch, modifier } = this._checkSideBlock(block, parent);
 		block.cumulativeWeight = entry.work;
 		storing(`could not store block ${block.index}`, () => {
 			entry.storedAt(this.blockStore.append(block));
@@ -1075,6 +1158,9 @@ export class Blockchain {
 		});
 		this._addEntry(entry);
 		this._wrote();
+		branch.entries.push(entry);
+		branch.branchModifiers.push(modifier);
+		branch.tip = entry.hash;
 		if (!Blockchain._isBetter(entry, this._tip)) {
 			return 'side';
 		}

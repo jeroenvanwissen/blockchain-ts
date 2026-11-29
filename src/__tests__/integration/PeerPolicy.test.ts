@@ -239,6 +239,39 @@ describe('Peer limits and misbehavior', () => {
 		expect(chain.hasBlock(early.hash)).toBe(false);
 	});
 
+	it('should refuse an invalid side block and score its sender, and relay neither it nor a valid side block', async () => {
+		const miner = openWallet(dir, 'miner').address;
+		const sender = await rawPeer(40_008);
+		const watcher = await rawPeer(40_009);
+		const relayed: string[] = [];
+		watcher.on('message', (raw: Buffer) => {
+			const message = JSON.parse(raw.toString()) as { type: MessageType; data: { hash?: string } };
+			if (message.type === MessageType.BLOCK && message.data.hash) relayed.push(message.data.hash);
+		});
+		const first = blockOnTip(chain, miner, chain.getLatestBlock().timestamp + 30_000);
+		await chain.addMinedBlock(first);
+		const second = blockOnTip(chain, miner, first.timestamp + 30_000);
+		await chain.addMinedBlock(second);
+		// Siblings of block 2: one claims too much, one is valid but loses the equal-work tie-break
+		const overpaying = blockOn(chain, first, miner, first.timestamp + 31_000, POW_BLOCK_REWARD + 1n);
+		let losing = blockOn(chain, first, miner, first.timestamp + 32_000);
+		for (let ms = 33_000; losing.hash < second.hash; ms += 1000) losing = blockOn(chain, first, miner, first.timestamp + ms);
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const handled = jest.spyOn(node as any, 'handleBlockMessage');
+
+		sender.send(JSON.stringify({ type: MessageType.BLOCK, data: overpaying }));
+		sender.send(JSON.stringify({ type: MessageType.BLOCK, data: losing }));
+		await waitUntil(() => handled.mock.calls.length === 2);
+		await Promise.all(handled.mock.results.map((result) => result.value as Promise<void>));
+		await new Promise((resolve) => setTimeout(resolve, 200)); // a relay would have arrived by now
+
+		expect(scoreOf(40_008)).toBe(50);
+		expect(chain.hasBlock(overpaying.hash)).toBe(false);
+		expect(chain.hasBlock(losing.hash)).toBe(true);
+		expect(chain.getLatestBlock().hash).toBe(second.hash);
+		expect(relayed).toEqual([]);
+	});
+
 	it('should not count a block it could not store against the peer: the fault is its own disk', async () => {
 		const miner = openWallet(dir, 'miner').address;
 		const peer = await rawPeer(40_004);

@@ -1,7 +1,8 @@
 // Scale measurement (TASK-0052): `npm run scale [-- --blocks <n>] [--batch <n>]`. Builds a chain
 // in-process in a temp dir, one signed payment per block, on a simulated clock (30 s per block)
 // with difficulty validation off, and reports per batch how long accepting a block takes
-// (`addMinedBlock`), the heap and the chain database's size; then how long a start takes from it
+// (`addMinedBlock`), how long storing a side block takes (a sibling of the tip that loses the
+// tie-break, TASK-0058), the heap and the chain database's size; then how long a start takes from it
 // and with --reindex, and the time per block to sync the chain into a new node in batches as a
 // peer sends them (`addBlocks`, TASK-0054). Run it before and after a change
 // to storage or chain state to see how costs grow with the chain. Uses plain console output (a
@@ -9,9 +10,11 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Block } from './blockchain/Block.js';
 import { Blockchain, type BlockchainOptions } from './blockchain/Blockchain.js';
+import { Transaction } from './blockchain/Transaction.js';
 import { Wallet } from './blockchain/Wallet.js';
-import { BLOCK_TIME, COIN, COIN_MATURITY, GENESIS_TIMESTAMP, SYNC_BATCH_SIZE } from './config.js';
+import { BLOCK_TIME, COIN, COIN_MATURITY, GENESIS_TIMESTAMP, POW_BLOCK_REWARD, SYNC_BATCH_SIZE } from './config.js';
 import { setLogLevel } from './logger.js';
 
 function option(name: string, fallback: number): number {
@@ -47,6 +50,26 @@ function timed<T>(action: () => T): [T, string] {
 	return [result, (performance.now() - start).toFixed(0)];
 }
 
+const SIDE_SAMPLES = 5;
+
+/** Average ms to store a side block: siblings of the tip that lose the equal-work tie-break. */
+async function sideBlockMs(chain: Blockchain, address: string): Promise<string> {
+	const tip = chain.getLatestBlock();
+	let total = 0;
+	for (let i = 0, offset = 1; i < SIDE_SAMPLES; offset++) {
+		const timestamp = tip.timestamp + offset;
+		const sibling = new Block(timestamp, [Transaction.coinbase(address, POW_BLOCK_REWARD, tip.index, timestamp)], tip.previousHash, 0, tip.bits, tip.index);
+		sibling.solve();
+		if (sibling.hash < tip.hash) continue; // it would win the tie-break and reorganize
+		const start = performance.now();
+		const outcome = await chain.addMinedBlock(sibling);
+		total += performance.now() - start;
+		if (outcome !== 'side') throw new Error(`a losing sibling was ${outcome}`);
+		i++;
+	}
+	return (total / SIDE_SAMPLES).toFixed(2);
+}
+
 /** Build the chain and report per batch. */
 async function build(dir: string, options: BlockchainOptions & { blocksDir: string }): Promise<void> {
 	const miner = new Wallet(path.join(dir, 'miner.dat'));
@@ -68,7 +91,8 @@ async function build(dir: string, options: BlockchainOptions & { blocksDir: stri
 			accepting += performance.now() - start;
 			if (height === end - 1) {
 				const perBlock = (accepting / (end - first)).toFixed(2);
-				console.log(`[scale] blocks ${first + 1}-${end}: accept ${perBlock} ms/block, heap ${heapMb()} MB, chain.db ${dbKb(options.blocksDir)} KB`);
+				const side = await sideBlockMs(chain, receiver.address);
+				console.log(`[scale] blocks ${first + 1}-${end}: accept ${perBlock} ms/block, side block ${side} ms, heap ${heapMb()} MB, chain.db ${dbKb(options.blocksDir)} KB`);
 			}
 		}
 	}

@@ -185,7 +185,7 @@ describe('Block tree and reorganizations', () => {
 		expectConsistent(reopened);
 	});
 
-	it('should keep the old chain when the heavier branch contains an invalid block', async () => {
+	it('should refuse an invalid block on a competing branch before storing it, and keep the chain', async () => {
 		await mineBlocks(chain, a.address, 2);
 		const tip = chain.getLatestBlock().hash;
 		const before = utxoSnapshot(chain);
@@ -200,24 +200,15 @@ describe('Block tree and reorganizations', () => {
 		const b3 = blockOn([...fork, b1, b2], b);
 		advanceTime(SPACING * 2);
 
-		// b2 ties the tip and b3 beats it, so the reorg attempt (and its failure) can come from
-		// either call depending on the tie-break; the outcome is the same
-		const errors: string[] = [];
-		for (const block of [b1, b2, b3]) {
-			try {
-				await chain.addMinedBlock(block);
-			} catch (error) {
-				errors.push((error as Error).message);
-			}
-		}
+		// Side blocks are validated on their branch before they are stored (TASK-0058): b2 is
+		// refused, so b3 has no parent and the heavier branch never forms
+		await expect(chain.addMinedBlock(b1)).resolves.toBe('side');
+		await expect(chain.addMinedBlock(b2)).rejects.toThrow('transaction 1: input references a missing or spent output');
+		await expect(chain.addMinedBlock(b3)).rejects.toThrow('unknown parent block');
 
-		expect(errors.some((e) => e.includes('transaction 1: input references a missing or spent output'))).toBe(true);
 		expect(chain.getLatestBlock().hash).toBe(tip);
 		expect(utxoSnapshot(chain)).toEqual(before);
-		expect(chain['_index'].get(b2.hash)?.isInvalid).toBe(true);
-		await expect(chain.addMinedBlock(blockOn([...fork, b1, b2], a))).rejects.toThrow(
-			'parent block is invalid',
-		);
+		expect(chain.hasBlock(b2.hash)).toBe(false);
 	});
 
 	it('should break equal-work PoW ties by the lower block hash, whatever the arrival order', async () => {

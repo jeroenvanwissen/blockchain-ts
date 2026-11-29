@@ -164,6 +164,7 @@ Key constants in `src/config.ts`:
 | `MAX_MEMPOOL_BYTES`             | 8 MB    | Pending transactions beyond this evict the lowest fee rates |
 | `MAX_INBOUND_PEERS` / `MAX_OUTBOUND_PEERS` | 32 / 8 | Connection caps; extra known peers wait for a free slot |
 | `BAN_SCORE` / `BAN_DURATION`    | 100 / 24 h | Misbehavior points that get a peer banned, and for how long |
+| `MAX_REORG_DEPTH`               | 500     | Deepest a branch may fork below the tip to be stored or followed (about 4 hours of blocks) |
 | `BLOCK_TIME`                    | 30      | Target seconds between blocks                  |
 | `RETARGET_WINDOW`               | 16      | Smoothing N of the per-block retarget          |
 | `MAX_RETARGET_SPACING`          | 300 s   | Longer gaps count as this much in the retarget |
@@ -507,7 +508,7 @@ JSON over WebSocket. Every connection starts with a handshake; other messages ar
 | `VERACK`      | Reply     | Acknowledges a valid `VERSION`; the peer is ready after both |
 | `GET_BLOCKS`  | Request   | Block locator (tip-dense, then exponentially sparse hashes) |
 | `BLOCKS`      | Reply     | Up to 200 blocks after the highest common block, plus `more` |
-| `BLOCK`       | Broadcast | New or newly synced tip block; relayed once accepted, never back to the sender. An unknown parent triggers `GET_BLOCKS` to that peer |
+| `BLOCK`       | Broadcast | New or newly synced tip block; relayed once it becomes the node's tip, never back to the sender (a block stored on a side branch isn't relayed). An unknown parent triggers `GET_BLOCKS` to that peer |
 | `TRANSACTION` | Broadcast | New transaction; relayed once accepted to the mempool, never back to the sender. Also the reply to `GET_TRANSACTIONS` |
 | `PEERS`       | Broadcast | Known peer addresses (discovery) |
 | `MEMPOOL`     | Both, after the handshake | The txids of up to 5,000 pending transactions, highest fee rates first. The receiver requests the ones it lacks once it has the sender's chain: right away if it has the sender's tip, otherwise after syncing from it |
@@ -591,6 +592,10 @@ If only the API port (P2P port + 1000) is taken, the node keeps running without 
 Start once with `--reindex`: the node rebuilds `blocks/chain.db` from the block files, validating every stored block from genesis. It does the same by itself when the database is missing or unreadable. On a long chain this takes a while (about 0.35 ms per block).
 
 A rebuild also clears what versions before 2026-11-29 could leave behind: a valid block marked invalid because a changed copy of it arrived first. Such a node stays behind the network and logs `Rejected invalid block from peer: parent block is invalid` for blocks other nodes accept.
+
+### Node Stays on Its Own Chain
+
+`Not following a peer whose chain forks too deep: branch forks N blocks below the tip` means the node's chain and its peers' split more than `MAX_REORG_DEPTH` (500) blocks ago: both sides kept producing blocks while apart. A node never reorganizes that deep, so it can't rejoin by itself. To follow the network again, stop the node, move its `blocks/` directory away (the wallet is outside it) and start it: it syncs the network's chain from scratch. Blocks it produced on its own chain are lost. A node that was only offline isn't affected: it didn't produce blocks, so the network's chain extends its tip.
 
 ### Node Can't Connect to Peers
 

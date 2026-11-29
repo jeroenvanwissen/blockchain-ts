@@ -85,7 +85,7 @@ interface PeerState {
 }
 
 /** Block rejections an honest peer can cause (races, our clock): no misbehavior points. */
-const BENIGN_BLOCK_ERRORS = ['block already known', 'unknown parent block', 'too far in the future'];
+const BENIGN_BLOCK_ERRORS = ['block already known', 'unknown parent block', 'too far in the future', 'blocks below the tip'];
 
 function isLoopback(ip: string): boolean {
 	return ip === '::1' || ip.startsWith('127.');
@@ -413,6 +413,11 @@ export class P2PServer {
 	private _blockRejected(socket: WebSocket | undefined, error: Error): void {
 		if (error instanceof StorageError) {
 			log.warn('Could not store a block from a peer:', error.message); // our disk, not the peer's fault
+			return;
+		}
+		if (error.message.includes('blocks below the tip')) {
+			// An honest peer on a branch we can no longer reorganize to (TASK-0058): we stay apart
+			log.warn('Not following a peer whose chain forks too deep:', error.message);
 			return;
 		}
 		if (BENIGN_BLOCK_ERRORS.some((benign) => error.message.includes(benign))) {
@@ -927,9 +932,14 @@ export class P2PServer {
 				return;
 			}
 			const outcome = await this.blockchain.addMinedBlock(block);
-			const label = outcome === 'side' ? 'Stored side-branch block' : 'Accepted block';
-			log.info(`${label} ${block.index} (${block.hash.slice(0, 16)}) from peer`);
-			// Relay only accepted blocks, and not back to the sender
+			if (outcome === 'side') {
+				// Validated, but not our tip: a losing sibling or a branch with less work isn't relayed
+				// (TASK-0058). A branch that wins spreads from the nodes it wins at.
+				log.info(`Stored side-branch block ${block.index} (${block.hash.slice(0, 16)}) from peer`);
+				return;
+			}
+			log.info(`Accepted block ${block.index} (${block.hash.slice(0, 16)}) from peer`);
+			// Relay blocks that became our tip, not back to the sender
 			this.broadcast({ type: MessageType.BLOCK, data: block }, from);
 		} catch (error) {
 			this._blockRejected(from, error as Error);

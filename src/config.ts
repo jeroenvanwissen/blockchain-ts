@@ -64,7 +64,7 @@ export const MAX_API_BODY_BYTES = 64 * 1024; // larger request bodies get 413
 
 // Peer protocol (TASK-0013)
 export const NETWORK_MAGIC = 'blockchain-ts/devnet'; // peers on another network are dropped
-export const PROTOCOL_VERSION = 3; // 2: transaction timestamp rules (TASK-0025); 3: 1200 PoW blocks (TASK-0051)
+export const PROTOCOL_VERSION = 4; // 2: transaction timestamp rules (TASK-0025); 3: 1200 PoW blocks (TASK-0051); 4: reorganizations at most MAX_REORG_DEPTH deep (TASK-0058)
 export const HANDSHAKE_TIMEOUT = 10_000; // ms to complete VERSION/VERACK before disconnecting
 export const SYNC_BATCH_SIZE = 200; // max blocks per BLOCKS reply
 export const MAX_LOCATOR_HASHES = 64; // max hashes accepted in a GET_BLOCKS locator
@@ -136,6 +136,9 @@ export const BLOCK_RESERVED_BYTES = 2_000; // template budget kept for header, c
 // minimum is mempool and wallet policy, not a block rule.
 export const MIN_RELAY_FEE_PER_KB = 10_000n; // base units per 1000 bytes of serialized transaction (0.0001 coin)
 export const MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60 * 1000; // 2 hours in ms
+// Deepest a branch may fork below the tip to be stored or activated (blocks, about 4 hours): bounds
+// the work to validate a side block and how far a reorganization reaches (TASK-0058)
+export const MAX_REORG_DEPTH = 500;
 
 // Block timing and targets
 export const BLOCK_TIME = 30; // Target time between blocks in seconds

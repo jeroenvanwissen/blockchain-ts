@@ -1,6 +1,7 @@
 // Regression tests for the attack scenarios in the assessments in tasks/ (the first in
 // assessment-2026-11-23.md). Each asserts the desired behaviour; open scenarios are marked
 // test.failing until the fixing task lands.
+import * as fs from 'fs';
 import * as path from 'path';
 import { Block } from '../../blockchain/Block.js';
 import { Blockchain } from '../../blockchain/Blockchain.js';
@@ -20,6 +21,7 @@ import {
 } from '../../config.js';
 import {
 	advanceTime,
+	buildStakeBlock,
 	extendBranch,
 	findStakeBlock,
 	finishPowPhase,
@@ -30,6 +32,7 @@ import {
 	openWallet,
 	POS_TEST_CUTOFF,
 	removeTempDir,
+	resealStakeBlock,
 	solve,
 	stakeBlocks,
 	useTestClock,
@@ -394,6 +397,118 @@ describe('Consensus attacks', () => {
 
 			jest.setSystemTime(block.timestamp);
 			expect(openChain(dir).getLatestBlock().hash).toBe(block.hash);
+		});
+	});
+
+	// F-037 — fixed by TASK-0058: a side block was stored after checking only its size, type,
+	// proof of work and target. Junk PoS blocks filled every node's disk (and were relayed), and a
+	// branch of blocks dated 1 ms apart claimed more work than the real chain, because its target
+	// came from its own unchecked timestamps; the node disconnected the real blocks before the
+	// first fake one failed. Side blocks are now validated on their branch before they are stored.
+	describe('junk side blocks (F-037)', () => {
+		const peerDirs: string[] = [];
+
+		afterEach(() => {
+			peerDirs.splice(0).forEach(removeTempDir);
+		});
+
+		const blockFileBytes = () => {
+			const blocks = path.join(dir, 'blocks');
+			return fs
+				.readdirSync(blocks)
+				.filter((name) => /^blk\d{5}\.dat$/.test(name))
+				.reduce((total, name) => total + fs.statSync(path.join(blocks, name)).size, 0);
+		};
+
+		test('should refuse a PoS side block with a bad timestamp, signature, coinstake, kernel or transaction before storing it', async () => {
+			const miner = openWallet(dir, 'miner');
+			const other = openWallet(dir, 'other');
+			const node = openPosChain(dir);
+			await finishPowPhase(node, miner.address);
+			const peerDir = makeTempDir();
+			peerDirs.push(peerDir);
+			const peer = openPosChain(peerDir);
+			await peer.addBlocks(node.getChain().slice(1));
+			await stakeBlocks(node, miner, 1);
+			advanceTime(STAKE_TIMESTAMP_GRANULARITY);
+			const sibling = findStakeBlock(peer, miner); // a valid side block for the node
+
+			const changed = (change: (block: Block) => void) => {
+				const copy = Block.fromJSON(JSON.parse(JSON.stringify(sibling)));
+				change(copy);
+				resealStakeBlock(copy, miner);
+				return copy;
+			};
+			const junk: [Block, string][] = [
+				[
+					changed((block) => {
+						block.timestamp += 1000;
+						block.transactions[1].timestamp = block.timestamp;
+					}),
+					'PoS block timestamp must be a multiple',
+				],
+				[
+					Object.assign(Block.fromJSON(JSON.parse(JSON.stringify(sibling))), {
+						signature: other.signDigest(Buffer.from(sibling.hash, 'hex')),
+					}),
+					'invalid block signature',
+				],
+				[changed((block) => (block.transactions[1].outputs[1].address = other.address)), 'coinstake must return the stake to the kernel owner'],
+				[
+					changed((block) => (block.transactions[1].inputs[0] = { previousTx: 'ab'.repeat(32), outputIndex: 0, publicKey: '', signature: '' })),
+					'kernel input is missing or spent',
+				],
+				[
+					changed((block) => {
+						for (let i = 0; i < 20; i++) {
+							const fromNothing = new Transaction(
+								[{ previousTx: (i + 16).toString(16).padStart(64, '0'), outputIndex: 0, publicKey: '', signature: '' }],
+								[{ address: miner.address, amount: COIN }],
+								block.timestamp,
+							);
+							miner.signTransaction(fromNothing);
+							block.transactions.push(fromNothing);
+						}
+					}),
+					'transaction 2: input references a missing or spent output',
+				],
+			];
+
+			const stored = blockFileBytes();
+			for (const [block, reason] of junk) {
+				await expect(node.addMinedBlock(block)).rejects.toThrow(reason);
+				expect(node.hasBlock(block.hash)).toBe(false);
+			}
+			expect(blockFileBytes()).toBe(stored);
+			await expect(node.addMinedBlock(sibling)).resolves.toMatch(/^(side|reorganized)$/);
+		});
+
+		test('should not let a branch of fake blocks force a reorganization', async () => {
+			const miner = openWallet(dir, 'miner');
+			const node = openPosChain(dir);
+			await finishPowPhase(node, miner.address);
+			const fork = node.getChain();
+			const kernel = node.getStakeableUTXOs(miner.addresses(), Date.now())[0];
+			await stakeBlocks(node, miner, 5);
+			const tip = node.getLatestBlock().hash;
+
+			// Blocks 1 ms apart: by their own timestamps each one's target is about 12% harder
+			const fake = [...fork];
+			for (let i = 0; i < 20; i++) {
+				const parent = fake[fake.length - 1];
+				const block = buildStakeBlock(node, miner, kernel, parent.timestamp + 1, parent);
+				block.bits = requiredBits(fake, fake.length, true);
+				resealStakeBlock(block, miner);
+				fake.push(block);
+			}
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const disconnects = jest.spyOn(node as any, '_disconnectTip');
+
+			const { added, rejected } = await node.addBlocks(fake.slice(fork.length));
+			expect(added).toBe(0);
+			expect(rejected?.message).toContain('PoS block timestamp must be a multiple');
+			expect(disconnects).not.toHaveBeenCalled();
+			expect(node.getLatestBlock().hash).toBe(tip);
 		});
 	});
 });

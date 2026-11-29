@@ -116,7 +116,7 @@ The goal of the ordering is a node that actually works end to end: it starts, mi
 | --- | --- | --- | --- | --- | --- | --- |
 | [TASK-0056](TASK-0056-pos-rule-tests.md) | Tests for every PoS block rule | done | P1 | small | none | F-056 |
 | [TASK-0057](TASK-0057-invalid-only-for-committed-content.md) | A block is marked invalid only for content its hash commits to, never for the clock | done | P1 | medium | TASK-0056 | F-036, F-041 |
-| [TASK-0058](TASK-0058-side-blocks-cost-their-producer.md) | Side blocks cost their producer: checked before they are stored or relayed | pending | P1 | large | TASK-0057 | F-037 |
+| [TASK-0058](TASK-0058-side-blocks-cost-their-producer.md) | Side blocks cost their producer: checked before they are stored or relayed | done | P1 | large | TASK-0057 | F-037 |
 | [TASK-0059](TASK-0059-peer-send-backpressure.md) | Backpressure on peer sends; block replies read only what they send | pending | P1 | small | none | F-038 |
 | [TASK-0060](TASK-0060-never-replace-unreadable-wallet.md) | Never replace an unreadable wallet file | pending | P1 | small | none | F-039, F-054, F-055 |
 | [TASK-0061](TASK-0061-sync-within-request-limit.md) | Sync a long chain without tripping the request limit | pending | P1 | small | none | F-043 |
@@ -130,6 +130,7 @@ The goal of the ordering is a node that actually works end to end: it starts, mi
 | [TASK-0069](TASK-0069-wallet-api-fixes.md) | Wallet and API fixes: unlock timeouts, proxied requests, peer IPs, CLI input and remote API | pending | P2 | small | none | F-046, F-055 |
 | [TASK-0070](TASK-0070-relay-and-peer-costs.md) | Relay and peer-handling costs: transaction seen-cache, scoring, banned peers, orphans, mempool eviction | pending | P3 | medium | TASK-0057 | F-052, F-053 |
 | [TASK-0071](TASK-0071-pending-across-reorg.md) | Keep pending transactions whose inputs a reorganization unconfirms | pending | P3 | medium | none | F-051 |
+| [TASK-0072](TASK-0072-duplicate-stakes.md) | Bound the block variants one kernel hit can produce, without splitting nodes | pending | P2 | medium | TASK-0058 | TASK-0058 outcome |
 
 ## History: migrated from `.agent/TASKS.md` (2026-11-23)
 

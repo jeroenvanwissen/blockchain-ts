@@ -29,3 +29,5 @@ One of the following, or both, after the owner decides:
 ## Notes
 
 Decision needed: checkpoints (need a release per checkpoint; the design this project follows), a depth limit (no releases; a node that was offline long can't rejoin alone), or both. See the reassessment's open questions. This fits with TASK-0058's bound on how deep a side branch may fork.
+
+**2026-11-29:** the owner chose a depth limit of 500 blocks for TASK-0058, which added it: `MAX_REORG_DEPTH`, enforced when a side block is stored and when a branch is activated. A branch from genesis is refused by it. What remains here: the long-range regression test in `ConsensusAttacks.test.ts`, and whether to add checkpoints as well.
