@@ -73,6 +73,13 @@ export interface BlockchainOptions {
 /** Writing or reading a block or its state failed (disk full, I/O): the block itself may be fine. */
 export class StorageError extends Error {}
 
+/**
+ * A block refused for something its hash doesn't commit to: a changed copy of a block (its
+ * signature, a transaction repeated) or this node's clock. The block that hash names may be
+ * valid, so it is neither stored nor marked invalid (TASK-0057).
+ */
+export class UncommittedError extends Error {}
+
 /** Run a write to the block files or the chain database; a failure becomes a StorageError. */
 function storing<T>(what: string, write: () => T): T {
 	try {
@@ -322,6 +329,64 @@ export class Blockchain {
 		return this.chain.length <= this._options.powCutoffBlock;
 	}
 
+	/**
+	 * Throws an UncommittedError unless the block is the one its hash names: the hash is its
+	 * header's, the block signature is right (PoS: by the kernel input's key, over the hash; PoW:
+	 * none), and no transaction is in it twice (a repeated last transaction leaves the merkle root,
+	 * so the hash, as it is). Needs no chain state. A block failing it is a changed copy, and the
+	 * block its hash names may be valid: it is refused, never marked invalid (TASK-0057).
+	 */
+	private static _checkCommitted(block: Block): void {
+		const refuse = (reason: string): never => {
+			throw new UncommittedError(reason);
+		};
+		if (block.hash !== block.calculateHash()) refuse('block hash mismatch');
+		if (block.isProofOfWork()) {
+			if (block.signature) refuse('PoW blocks must not carry a block signature');
+		} else {
+			const publicKey = block.transactions[1].inputs[0].publicKey;
+			let isSigned: boolean;
+			try {
+				isSigned =
+					/^[0-9a-f]{128}$/.test(block.signature) &&
+					/^[0-9a-f]{66}$/.test(publicKey) &&
+					secp256k1.ecdsaVerify(
+						Buffer.from(block.signature, 'hex'),
+						Buffer.from(block.hash, 'hex'),
+						Buffer.from(publicKey, 'hex'),
+					);
+			} catch {
+				isSigned = false; // malformed signature or key bytes
+			}
+			if (!isSigned) refuse('invalid block signature');
+		}
+		const seen = new Set<string>();
+		for (const tx of block.transactions) {
+			const witness = tx.witnessHash();
+			if (seen.has(witness)) refuse('block contains the same transaction twice');
+			seen.add(witness);
+		}
+	}
+
+	private static _isCommitted(block: Block): boolean {
+		try {
+			Blockchain._checkCommitted(block);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Throws an UncommittedError for a block dated more than MAX_FUTURE_BLOCK_TIME ahead of this
+	 * node's clock: a later look may accept it, so it is refused, never marked invalid.
+	 */
+	private _checkNotTooNew(block: Block): void {
+		if (this._options.validateTimestamps && block.timestamp > Date.now() + MAX_FUTURE_BLOCK_TIME) {
+			throw new UncommittedError('block timestamp too far in the future');
+		}
+	}
+
 	private validateBlockCoinbase(block: Block): void {
 		if (block.transactions.length === 0) {
 			throw new Error('block must contain at least one transaction');
@@ -415,6 +480,9 @@ export class Blockchain {
 		const height = ctx.prevBlocks.length;
 		const parent = ctx.prevBlocks[height - 1];
 
+		// The block its hash names, before any rule that could get that hash marked invalid
+		Blockchain._checkCommitted(block);
+
 		// Structure and linkage (cheap checks first)
 		if (block.transactions.length > MAX_BLOCK_TRANSACTIONS) {
 			throw new Error('block exceeds maximum transaction count');
@@ -428,9 +496,6 @@ export class Blockchain {
 		if (block.previousHash !== parent.hash) {
 			throw new Error('broken link: previous hash does not match');
 		}
-		if (block.hash !== block.calculateHash()) {
-			throw new Error('block hash mismatch');
-		}
 		this.validateBlockCoinbase(block);
 
 		// Timestamps (block spacing is governed by the retarget, not a minimum interval)
@@ -438,10 +503,8 @@ export class Blockchain {
 			if (block.timestamp <= this.getMedianTimePastForChain(ctx.prevBlocks, height - 1)) {
 				throw new Error('block timestamp must be greater than median time past');
 			}
-			if (block.timestamp > Date.now() + MAX_FUTURE_BLOCK_TIME) {
-				throw new Error('block timestamp too far in the future');
-			}
 		}
+		this._checkNotTooNew(block);
 
 		// Target (per-block retarget, separate for PoW and PoS) and consensus type
 		if (
@@ -454,9 +517,6 @@ export class Blockchain {
 		if (block.isProofOfWork()) {
 			if (height > this._options.powCutoffBlock) {
 				throw new Error(`PoW blocks no longer accepted after block ${this._options.powCutoffBlock}`);
-			}
-			if (block.signature) {
-				throw new Error('PoW blocks must not carry a block signature');
 			}
 			if (!block.isValid()) {
 				throw new Error('invalid proof of work');
@@ -581,28 +641,14 @@ export class Blockchain {
 			throw new Error('kernel does not meet the stake target');
 		}
 
-		// The block is signed by the staker: the kernel input's key, which must own the kernel
+		// The block signature verified against the kernel input's key (_checkCommitted): that key
+		// must own the kernel, so the block is signed by the staker
 		const publicKey = kernelInput.publicKey;
 		if (
 			!/^[0-9a-f]{66}$/.test(publicKey) ||
 			addressFromPublicKey(Buffer.from(publicKey, 'hex')) !== staker
 		) {
 			throw new Error('kernel input public key does not own the stake');
-		}
-		let isSigned: boolean;
-		try {
-			isSigned =
-				/^[0-9a-f]{128}$/.test(block.signature) &&
-				secp256k1.ecdsaVerify(
-					Buffer.from(block.signature, 'hex'),
-					Buffer.from(block.hash, 'hex'),
-					Buffer.from(publicKey, 'hex'),
-				);
-		} catch {
-			isSigned = false; // malformed signature or key bytes
-		}
-		if (!isSigned) {
-			throw new Error('invalid block signature');
 		}
 		return hash;
 	}
@@ -902,6 +948,8 @@ export class Blockchain {
 	 * disconnect back to the fork point, then connect the branch with full validation. If a
 	 * branch block is invalid it is marked so (in the database too), and the valid part before
 	 * it stays active if it beats the chain it replaced; otherwise the previous chain is restored.
+	 * A block refused for something its hash doesn't commit to (an UncommittedError, thrown on as
+	 * one) is handled the same way but not marked.
 	 * A StorageError goes straight up: the write batch puts the state back. `targetBlock`, when
 	 * the caller has it, saves reading the target block back from the block files.
 	 */
@@ -926,8 +974,11 @@ export class Blockchain {
 		} catch (error) {
 			if (error instanceof StorageError) throw error;
 			const failed = branch[connected];
-			failed.isInvalid = true;
-			storing(`could not mark block ${failed.height} invalid`, () => this._db.markInvalid(failed.hash));
+			const uncommitted = error instanceof UncommittedError; // says nothing about the block its hash names
+			if (!uncommitted) {
+				failed.isInvalid = true;
+				storing(`could not mark block ${failed.height} invalid`, () => this._db.markInvalid(failed.hash));
+			}
 			// The valid part of the branch stays if it beats the chain it replaced (fork choice)
 			const replaced = disconnected.length > 0 ? this._index.get(disconnected[disconnected.length - 1].hash)! : fork;
 			if (connected > 0 && Blockchain._isBetter(this._tip, replaced)) {
@@ -937,7 +988,8 @@ export class Blockchain {
 				for (const block of disconnected) this._connectTip(block, this._index.get(block.hash)!); // known valid
 			}
 			const reason = (error as Error).message;
-			throw Object.assign(new Error(failed === target ? reason : `block ${failed.height}: ${reason}`, { cause: error }), {
+			const message = failed === target ? reason : `block ${failed.height}: ${reason}`;
+			throw Object.assign(uncommitted ? new UncommittedError(message, { cause: error }) : new Error(message, { cause: error }), {
 				height: failed.height,
 				reason,
 			});
@@ -956,8 +1008,14 @@ export class Blockchain {
 		this._readmitTransactions(disconnected.flatMap((block) => block.transactions));
 	}
 
-	/** Checks for a block stored on a side branch; full validation happens if it becomes active. */
+	/**
+	 * Checks before a block is stored on a side branch: that it is the block its hash names and
+	 * isn't too new (neither marks it invalid), then what needs no branch state. Full validation
+	 * happens if it becomes active.
+	 */
 	private _checkSideBlock(block: Block, parent: ChainEntry): void {
+		Blockchain._checkCommitted(block);
+		this._checkNotTooNew(block);
 		const height = parent.height + 1;
 		if (block.transactions.length > MAX_BLOCK_TRANSACTIONS) {
 			throw new Error('block exceeds maximum transaction count');
@@ -1681,12 +1739,13 @@ export class Blockchain {
 	 * A stored block the tree doesn't have yet (one after the database's last, or any in a
 	 * rebuild): record it, then activate its branch if that beats the tip, as for a block from a
 	 * peer, with the block in hand, so a rebuild reads each block once. An invalid block is marked
-	 * so; an unusable one (unknown parent, wrong hash or height) is skipped.
+	 * so; an unusable one (unknown parent, wrong height, or not the block its hash names: a changed
+	 * copy an earlier version stored) is skipped.
 	 */
 	private _addStoredBlock(block: Block, position: BlockPosition): void {
 		if (this._index.has(block.hash)) return; // stored twice
 		const parent = this._index.get(block.previousHash);
-		if (!parent || block.hash !== block.calculateHash() || block.index !== parent.height + 1) {
+		if (!parent || block.index !== parent.height + 1 || !Blockchain._isCommitted(block)) {
 			log.warn(`skipping unusable stored block ${block.hash.slice(0, 16)}`);
 			return;
 		}
@@ -1699,9 +1758,14 @@ export class Blockchain {
 			this._activateBranch(entry, block);
 		} catch (error) {
 			if (error instanceof StorageError) throw error;
-			const { height, reason } = error as Error & { height: number; reason: string };
-			log.warn(`invalid stored block: block ${height}: ${reason}`);
+			Blockchain._logStoredBlockFailure(error as Error);
 		}
+	}
+
+	private static _logStoredBlockFailure(error: Error): void {
+		const { height, reason } = error as Error & { height: number; reason: string };
+		const what = error instanceof UncommittedError ? 'stored block not connected' : 'invalid stored block';
+		log.warn(`${what}: block ${height}: ${reason}`);
 	}
 
 	/**
@@ -1720,15 +1784,18 @@ export class Blockchain {
 
 	/**
 	 * Make the best valid known branch active (startup): connect stored blocks with more work
-	 * than the tip; a branch with an invalid block is marked so and the next best one tried.
+	 * than the tip; a branch with an invalid block is marked so and the next best one tried. A
+	 * block refused without a mark (an UncommittedError, e.g. dated ahead of a clock that went
+	 * back) is passed over until the next start.
 	 */
 	private _activateBest(): void {
+		const refused = new Set<string>();
 		for (;;) {
-			// One pass in height order: a block is out if it or an ancestor is invalid
+			// One pass in height order: a block is out if it or an ancestor is invalid or refused
 			const out = new Set<string>();
 			let best = this._tip;
 			for (const entry of [...this._index.values()].sort((a, b) => a.height - b.height)) {
-				if (entry.isInvalid || out.has(entry.previousHash)) {
+				if (entry.isInvalid || refused.has(entry.hash) || out.has(entry.previousHash)) {
 					out.add(entry.hash);
 					continue;
 				}
@@ -1739,8 +1806,12 @@ export class Blockchain {
 				this._activateBranch(best);
 			} catch (error) {
 				if (error instanceof StorageError) throw error;
-				const { height, reason } = error as Error & { height: number; reason: string };
-				log.warn(`invalid stored block: block ${height}: ${reason}`);
+				if (error instanceof UncommittedError) {
+					let failed = best;
+					while (failed.height > (error as Error & { height: number }).height) failed = this._index.get(failed.previousHash)!;
+					refused.add(failed.hash);
+				}
+				Blockchain._logStoredBlockFailure(error as Error);
 			}
 		}
 	}

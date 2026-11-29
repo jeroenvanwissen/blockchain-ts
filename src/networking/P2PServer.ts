@@ -151,7 +151,7 @@ export class P2PServer {
 	private readonly _aliases = new Map<string, string>(); // address → nonce of the node it reached, after a duplicate
 	private _server: WebSocketServer | null = null;
 	private _isClosing = false;
-	private readonly _seen = new Set<string>(); // recent `b:<hash>` / `t:<txid>`, oldest first
+	private readonly _seen = new Set<string>(); // recent `t:<txid>`, oldest first (blocks: the block index)
 	private readonly _banned = new Map<string, number>(); // ban key → expiry (ms)
 	private readonly _dialing = new Set<WebSocket>(); // outbound sockets not open yet
 	// Peer address → its latest redial attempt, until a handshake with it completes: a peer that
@@ -890,15 +890,14 @@ export class P2PServer {
 		if (accepted > 0) {
 			// Caught up: announce the new tip so peers that lack it can sync from us
 			const tip = this.blockchain.getLatestBlock();
-			this._markSeen(`b:${tip.hash}`);
 			this.broadcast({ type: MessageType.BLOCK, data: tip }, socket);
 		}
 		this._caughtUp(socket);
 	}
 
 	/**
-	 * Remember a relayed item; false if it was seen recently (duplicate, echo, or something
-	 * already rejected), so it is neither re-validated nor relayed again.
+	 * Remember a relayed transaction (`t:<txid>`); false if it was seen recently (duplicate,
+	 * echo, or something already rejected), so it is neither re-validated nor relayed again.
 	 */
 	private _markSeen(id: string): boolean {
 		if (this._seen.has(id)) return false;
@@ -919,8 +918,9 @@ export class P2PServer {
 			return;
 		}
 		try {
-			// Ignore blocks seen recently or already known (e.g. our own block echoed back)
-			if (!this._markSeen(`b:${block.hash}`) || this.blockchain.hasBlock(block.hash)) return;
+			// Ignore known blocks (e.g. our own block echoed back). A rejected block isn't remembered:
+			// a changed copy has the real block's hash, which must still get in (TASK-0057)
+			if (this.blockchain.hasBlock(block.hash)) return;
 			// Unknown parent: we are missing blocks; fetch them from this peer
 			if (!this.blockchain.hasBlock(block.previousHash)) {
 				if (from) this._requestBlocks(from);
@@ -968,7 +968,6 @@ export class P2PServer {
 
 	/** Announce a block produced or accepted locally. */
 	broadcastBlock(block: Block): void {
-		this._markSeen(`b:${block.hash}`);
 		this.broadcast({ type: MessageType.BLOCK, data: block });
 	}
 

@@ -590,6 +590,8 @@ If only the API port (P2P port + 1000) is taken, the node keeps running without 
 
 Start once with `--reindex`: the node rebuilds `blocks/chain.db` from the block files, validating every stored block from genesis. It does the same by itself when the database is missing or unreadable. On a long chain this takes a while (about 0.35 ms per block).
 
+A rebuild also clears what versions before 2026-11-29 could leave behind: a valid block marked invalid because a changed copy of it arrived first. Such a node stays behind the network and logs `Rejected invalid block from peer: parent block is invalid` for blocks other nodes accept.
+
 ### Node Can't Connect to Peers
 
 - Verify the peer node is running, and that `cli status` on both shows the same `network`

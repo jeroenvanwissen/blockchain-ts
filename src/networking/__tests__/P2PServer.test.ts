@@ -690,6 +690,7 @@ describe('P2PServer', () => {
 			const addBlock = jest.spyOn(blockchain, 'addMinedBlock');
 			const tx = signedTransaction();
 			const block = new Block(Date.now(), [Transaction.coinbase('x', 1n, 1)], blockchain.getChain()[0].hash, 0, undefined, 1);
+			jest.spyOn(blockchain, 'hasBlock').mockImplementation((hash) => hash === block.hash); // it broadcasts blocks it has
 			p2pServer.broadcastTransaction(tx);
 			p2pServer.broadcastBlock(block);
 

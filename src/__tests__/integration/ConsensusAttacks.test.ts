@@ -1,12 +1,26 @@
-// Regression tests for the attack scenarios in tasks/assessment-2026-11-23.md. Each asserts the
-// desired behaviour; open scenarios are marked test.failing until the fixing task lands.
+// Regression tests for the attack scenarios in the assessments in tasks/ (the first in
+// assessment-2026-11-23.md). Each asserts the desired behaviour; open scenarios are marked
+// test.failing until the fixing task lands.
+import * as path from 'path';
 import { Block } from '../../blockchain/Block.js';
-import type { Blockchain } from '../../blockchain/Blockchain.js';
+import { Blockchain } from '../../blockchain/Blockchain.js';
+import { BlockStore } from '../../blockchain/BlockStore.js';
+import { requiredBits } from '../../blockchain/retarget.js';
 import { Transaction } from '../../blockchain/Transaction.js';
 import type { Wallet } from '../../blockchain/Wallet.js';
-import { BLOCK_TIME, COIN_MATURITY, POS_BLOCK_REWARD, POW_BLOCK_REWARD } from '../../config.js';
+import {
+	BLOCK_TIME,
+	COIN,
+	COIN_MATURITY,
+	MAX_FUTURE_BLOCK_TIME,
+	POS_BLOCK_REWARD,
+	POW_BLOCK_REWARD,
+	STAKE_MIN_AGE,
+	STAKE_TIMESTAMP_GRANULARITY,
+} from '../../config.js';
 import {
 	advanceTime,
+	extendBranch,
 	findStakeBlock,
 	finishPowPhase,
 	makeTempDir,
@@ -14,13 +28,14 @@ import {
 	openChain,
 	openPosChain,
 	openWallet,
+	POS_TEST_CUTOFF,
 	removeTempDir,
 	solve,
 	stakeBlocks,
 	useTestClock,
 } from './helpers.js';
 
-describe('Consensus attacks (assessment 2026-11-23)', () => {
+describe('Consensus attacks', () => {
 	let dir: string;
 
 	beforeEach(() => {
@@ -31,8 +46,17 @@ describe('Consensus attacks (assessment 2026-11-23)', () => {
 
 	afterEach(() => {
 		jest.useRealTimers();
+		jest.restoreAllMocks();
 		removeTempDir(dir);
 	});
+
+	/** Write `block` to the block files behind the chain's back (closed), as an earlier version or a stop before the database commit leaves it. */
+	function storeBehindTheChain(chain: Blockchain, block: Block): void {
+		chain.close();
+		const store = new BlockStore(path.join(dir, 'blocks'));
+		store.append(block);
+		store.close();
+	}
 
 	// F-004 — fixed by TASK-0005
 	describe('spending a victim output (F-004)', () => {
@@ -141,6 +165,7 @@ describe('Consensus attacks (assessment 2026-11-23)', () => {
 			chain.getRequiredBits(true),
 			height,
 		);
+		block.signature = staker.signDigest(Buffer.from(block.hash, 'hex')); // signed like a PoS block
 		expect(block.isProofOfStake()).toBe(true);
 		await expect(chain.addMinedBlock(block)).rejects.toThrow('PoS blocks not accepted before block');
 	});
@@ -182,5 +207,193 @@ describe('Consensus attacks (assessment 2026-11-23)', () => {
 		const producer = openChain(dir, { ...options, minStakeAge: 0 });
 		const block = findStakeBlock(producer, attacker);
 		await expect(chain.addMinedBlock(block)).rejects.toThrow('too young to stake');
+	});
+
+	// F-036 — fixed by TASK-0057: the block hash doesn't cover the PoS block signature, a
+	// signature added to a PoW block, or a repeated last transaction (odd merkle levels repeat
+	// their last node), so a changed copy has an honest block's hash. A copy that arrived first
+	// was stored, failed when its branch activated, and got that hash marked invalid for good.
+	describe('changed copies of honest blocks (F-036)', () => {
+		const peerDirs: string[] = [];
+
+		afterEach(() => {
+			peerDirs.splice(0).forEach(removeTempDir);
+		});
+
+		/** The block as a peer would receive it: through the JSON wire form. */
+		const wire = (block: Block) => Block.fromJSON(JSON.parse(JSON.stringify(block)));
+
+		/** A copy signed by a key that didn't stake it (PoS), or with a signature at all (PoW). */
+		const signedByAnother = (block: Block) => {
+			const copy = wire(block);
+			copy.signature = openWallet(dir, 'other').signDigest(Buffer.from(copy.hash, 'hex'));
+			return copy;
+		};
+
+		/** A copy with its last transaction twice: same merkle root, so the same hash. */
+		const lastTransactionTwice = (block: Block) => {
+			const copy = wire(block);
+			copy.transactions.push(copy.transactions[copy.transactions.length - 1]);
+			expect(copy.calculateHash()).toBe(block.hash);
+			return copy;
+		};
+
+		/**
+		 * A node and a peer at the same tip. `next` builds the next block on a chain's tip (not
+		 * added), with payments so that it has three transactions: a copy can repeat the last.
+		 */
+		async function nodeAndPeer(kind: 'PoS' | 'PoW') {
+			const miner = openWallet(dir, 'miner');
+			const payer = openWallet(dir, 'payer');
+			const payee = openWallet(dir, 'payee').address;
+			const open = (at: string) => (kind === 'PoS' ? openPosChain(at) : openChain(at));
+			const node = open(dir);
+			if (kind === 'PoS') {
+				await mineBlocks(node, payer.address, 1);
+				await mineBlocks(node, miner.address, POS_TEST_CUTOFF - 1);
+				advanceTime((STAKE_MIN_AGE + 60) * 1000);
+			} else {
+				await mineBlocks(node, payer.address, COIN_MATURITY + 2);
+			}
+			const peerDir = makeTempDir();
+			peerDirs.push(peerDir);
+			const peer = open(peerDir);
+			await peer.addBlocks(node.getChain().slice(1));
+
+			const next = async (chain: Blockchain): Promise<Block> => {
+				for (let i = 0; i < (kind === 'PoS' ? 1 : 2); i++) {
+					await chain.addTransaction(chain.createPayment(payer, [{ address: payee, amount: COIN }]).transaction);
+				}
+				if (kind === 'PoS') return findStakeBlock(chain, miner);
+				advanceTime(BLOCK_TIME * 1000);
+				return solve(chain.createBlockTemplate(miner.address));
+			};
+			return { node, peer, next, reopen: () => open(dir) };
+		}
+
+		/**
+		 * Each block of the peer's branch reaches the node after a changed copy of it: as a side
+		 * block, as the block that reorganizes the node, in a sync batch, and extending the tip.
+		 * Returns the tip of the restarted node and of the peer's branch.
+		 */
+		async function copiesFirst(
+			kind: 'PoS' | 'PoW',
+			change: (block: Block) => Block,
+			reason: string,
+		): Promise<{ restartedTip: string; branchTip: string }> {
+			const { node, peer, next, reopen } = await nodeAndPeer(kind);
+			// Two blocks on the same parent: the node takes the tie-break winner, the peer the loser
+			const a = await next(node);
+			advanceTime(STAKE_TIMESTAMP_GRANULARITY); // so that the peer's block differs
+			const b = await next(peer);
+			const rank = (block: Block) => [Blockchain.tieBreak(block), block.hash].join(); // equal work
+			const [winner, loser] = rank(a) < rank(b) ? [a, b] : [b, a];
+			await node.addMinedBlock(winner);
+			await peer.addMinedBlock(loser);
+			const branch = [loser];
+			for (let i = 0; i < 3; i++) {
+				branch.push(await next(peer));
+				await peer.addMinedBlock(branch[branch.length - 1]);
+			}
+			const [sideBlock, reorgBlock, batchBlock, tipBlock] = branch;
+
+			await expect(node.addMinedBlock(change(sideBlock))).rejects.toThrow(reason);
+			await expect(node.addMinedBlock(sideBlock)).resolves.toBe('side');
+
+			await expect(node.addMinedBlock(change(reorgBlock))).rejects.toThrow(reason);
+			await expect(node.addMinedBlock(reorgBlock)).resolves.toBe('reorganized');
+
+			expect((await node.addBlocks([change(batchBlock)])).rejected?.message).toContain(reason);
+			await expect(node.addBlocks([batchBlock])).resolves.toEqual({ added: 1, rejected: undefined });
+
+			await expect(node.addMinedBlock(change(tipBlock))).rejects.toThrow(reason);
+			await expect(node.addMinedBlock(tipBlock)).resolves.toBe('connected');
+
+			node.close();
+			return { restartedTip: reopen().getLatestBlock().hash, branchTip: tipBlock.hash };
+		}
+
+		test('should take a PoS block after a copy signed by another key', async () => {
+			const { restartedTip, branchTip } = await copiesFirst('PoS', signedByAnother, 'invalid block signature');
+			expect(restartedTip).toBe(branchTip);
+		});
+
+		test('should take a PoW block after a copy that carries a signature', async () => {
+			const { restartedTip, branchTip } = await copiesFirst('PoW', signedByAnother, 'PoW blocks must not carry a block signature');
+			expect(restartedTip).toBe(branchTip);
+		});
+
+		test('should take a PoS block after a copy with its last transaction twice', async () => {
+			const { restartedTip, branchTip } = await copiesFirst('PoS', lastTransactionTwice, 'block contains the same transaction twice');
+			expect(restartedTip).toBe(branchTip);
+		});
+
+		test('should take a PoW block after a copy with its last transaction twice', async () => {
+			const { restartedTip, branchTip } = await copiesFirst('PoW', lastTransactionTwice, 'block contains the same transaction twice');
+			expect(restartedTip).toBe(branchTip);
+		});
+
+		test('should skip a copy an earlier version stored, so the real block still gets in', async () => {
+			const miner = openWallet(dir, 'miner');
+			const chain = openChain(dir);
+			await mineBlocks(chain, miner.address, 2);
+			advanceTime(BLOCK_TIME * 1000);
+			const block = solve(chain.createBlockTemplate(miner.address));
+			storeBehindTheChain(chain, signedByAnother(block));
+
+			const warnings = jest.spyOn(console, 'error').mockImplementation(() => {});
+			const reopened = openChain(dir);
+			expect(warnings).toHaveBeenCalledWith(expect.stringContaining(`skipping unusable stored block ${block.hash.slice(0, 16)}`));
+			await expect(reopened.addMinedBlock(block)).resolves.toBe('connected');
+		});
+	});
+
+	// F-041 — fixed by TASK-0057: "too far in the future" was checked only when a block
+	// connected, so a future-dated side block was stored, failed when its branch activated and
+	// was marked invalid for good, and its descendants were refused as children of an invalid
+	// block. A node whose clock was a little ahead accepted the same branch.
+	describe('blocks dated ahead of the clock (F-041)', () => {
+		test('should refuse a block dated too far ahead without marking it, and take it once its time comes', async () => {
+			const miner = openWallet(dir, 'miner');
+			const chain = openChain(dir);
+			await mineBlocks(chain, miner.address, 2);
+			const base = chain.getChain().slice(0, 2); // genesis and block 1
+			const ahead = Date.now() + MAX_FUTURE_BLOCK_TIME + 60_000;
+			const early = solve(
+				new Block(ahead, [Transaction.coinbase(miner.address, POW_BLOCK_REWARD, 2, ahead)], base[1].hash, 0, requiredBits(base, 2, false), 2),
+			);
+			const [, , , child, grandchild] = extendBranch([...base, early], miner.address, 2);
+
+			await expect(chain.addMinedBlock(early)).rejects.toThrow('block timestamp too far in the future');
+			await expect(chain.addMinedBlock(child)).rejects.toThrow('unknown parent block');
+			await expect(chain.addMinedBlock(grandchild)).rejects.toThrow('unknown parent block');
+			expect(chain.hasBlock(early.hash)).toBe(false);
+
+			advanceTime(3 * 60_000);
+			await expect(chain.addBlocks([early, child, grandchild])).resolves.toEqual({ added: 3, rejected: undefined });
+			expect(chain.getLatestBlock().hash).toBe(grandchild.hash);
+		});
+
+		test('should leave a stored block ahead of a clock that went back unmarked, and connect it later', async () => {
+			const miner = openWallet(dir, 'miner');
+			const chain = openChain(dir);
+			await mineBlocks(chain, miner.address, 2);
+			const tip = chain.getLatestBlock().hash;
+			advanceTime(BLOCK_TIME * 1000);
+			const block = solve(chain.createBlockTemplate(miner.address));
+			storeBehindTheChain(chain, block); // stored, not yet in the chain database
+
+			const warnings = jest.spyOn(console, 'error').mockImplementation(() => {});
+			jest.setSystemTime(block.timestamp - MAX_FUTURE_BLOCK_TIME - 60_000); // the clock went back
+			const behind = openChain(dir);
+			expect(behind.getLatestBlock().hash).toBe(tip);
+			expect(warnings).toHaveBeenCalledWith(
+				expect.stringContaining('stored block not connected: block 3: block timestamp too far in the future'),
+			);
+			behind.close();
+
+			jest.setSystemTime(block.timestamp);
+			expect(openChain(dir).getLatestBlock().hash).toBe(block.hash);
+		});
 	});
 });

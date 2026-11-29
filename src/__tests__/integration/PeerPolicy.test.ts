@@ -47,13 +47,17 @@ async function waitUntil(condition: () => boolean, timeoutMs = 10_000): Promise<
 	}
 }
 
-/** A PoW block on the tip at `timestamp` whose coinbase claims `claim`. */
-function blockOnTip(chain: Blockchain, miner: string, timestamp: number, claim = POW_BLOCK_REWARD): Block {
-	const tip = chain.getLatestBlock();
-	const coinbase = Transaction.coinbase(miner, claim, tip.index + 1, timestamp);
-	const block = new Block(timestamp, [coinbase], tip.hash, 0, chain.getRequiredBits(false), tip.index + 1);
+/** A PoW block on `parent` at `timestamp` whose coinbase claims `claim`. */
+function blockOn(chain: Blockchain, parent: Block, miner: string, timestamp: number, claim = POW_BLOCK_REWARD): Block {
+	const coinbase = Transaction.coinbase(miner, claim, parent.index + 1, timestamp);
+	const block = new Block(timestamp, [coinbase], parent.hash, 0, chain.getRequiredBits(false), parent.index + 1);
 	block.solve();
 	return block;
+}
+
+/** A PoW block on the tip at `timestamp` whose coinbase claims `claim`. */
+function blockOnTip(chain: Blockchain, miner: string, timestamp: number, claim = POW_BLOCK_REWARD): Block {
+	return blockOn(chain, chain.getLatestBlock(), miner, timestamp, claim);
 }
 
 describe('Peer limits and misbehavior', () => {
@@ -196,6 +200,43 @@ describe('Peer limits and misbehavior', () => {
 
 		expect(scoreOf(40_003)).toBe(20); // only the malformed transaction
 		expect(chain.hasBlock(future.hash)).toBe(false);
+	});
+
+	it('should take a block from one peer after refusing a changed copy of it from another', async () => {
+		const miner = openWallet(dir, 'miner').address;
+		const attacker = await rawPeer(40_005);
+		const honest = await rawPeer(40_006);
+		const block = blockOnTip(chain, miner, chain.getLatestBlock().timestamp + 30_000);
+		const copy = { ...block.toJSON(), signature: 'ab'.repeat(64) }; // the hash doesn't cover it
+
+		attacker.send(JSON.stringify({ type: MessageType.BLOCK, data: copy }));
+		await waitUntil(() => scoreOf(40_005) === 50);
+		honest.send(JSON.stringify({ type: MessageType.BLOCK, data: block }));
+		await waitUntil(() => chain.getLatestBlock().hash === block.hash);
+
+		expect(scoreOf(40_006)).toBe(0);
+	});
+
+	it('should not count the descendants of a block dated ahead of our clock', async () => {
+		const miner = openWallet(dir, 'miner').address;
+		const peer = await rawPeer(40_007);
+		const first = blockOnTip(chain, miner, chain.getLatestBlock().timestamp + 30_000);
+		await chain.addMinedBlock(first);
+		await chain.addMinedBlock(blockOnTip(chain, miner, first.timestamp + 30_000));
+		// A branch from block 1 whose first block a peer with a clock ahead of ours accepted
+		const ahead = Date.now() + MAX_FUTURE_BLOCK_TIME + 60_000;
+		const early = blockOn(chain, first, miner, ahead);
+		const child = blockOn(chain, early, miner, ahead + 30_000);
+		const grandchild = blockOn(chain, child, miner, ahead + 60_000);
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const handled = jest.spyOn(node as any, 'handleBlockMessage');
+
+		for (const block of [early, child, grandchild]) peer.send(JSON.stringify({ type: MessageType.BLOCK, data: block }));
+		await waitUntil(() => handled.mock.calls.length === 3);
+		await Promise.all(handled.mock.results.map((result) => result.value as Promise<void>));
+
+		expect(scoreOf(40_007)).toBe(0);
+		expect(chain.hasBlock(early.hash)).toBe(false);
 	});
 
 	it('should not count a block it could not store against the peer: the fault is its own disk', async () => {

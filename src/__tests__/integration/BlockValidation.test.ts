@@ -209,7 +209,8 @@ describe('Block validation (single path)', () => {
 		await mineBlocks(chain, miner.address, COIN_MATURITY + 1);
 		const balanceBefore = chain.getBalance(miner.address);
 		const tx = spendFirstUtxo(chain, miner, openWallet(dir, 'a').address);
-		await expect(chain.addMinedBlock(nextBlock(chain, miner, [tx, tx]))).rejects.toThrow(
+		const conflicting = spendFirstUtxo(chain, miner, openWallet(dir, 'b').address);
+		await expect(chain.addMinedBlock(nextBlock(chain, miner, [tx, conflicting]))).rejects.toThrow(
 			'transaction 2: input references a missing or spent output',
 		);
 
