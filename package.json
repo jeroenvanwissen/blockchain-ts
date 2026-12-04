@@ -34,7 +34,7 @@
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@types/jest": "^30.0.0",
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.11",
 		"@types/secp256k1": "^4.0.7",
 		"@types/ws": "^8.18.2",
 		"eslint": "^10.15.0",
